@@ -91,6 +91,8 @@ def _complete_oauth(
     )
     assert get_res.status_code == 200
     assert client_name in get_res.text
+    csp = get_res.headers.get("content-security-policy", "")
+    assert "default-src 'none'" in csp and "form-action" not in csp
     form_token = _extract_form_token(get_res.text)
 
     post_res = api.post(
