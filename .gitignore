@@ -1,0 +1,51 @@
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+/compose.override.y*ml
+*.btbackup
+*.tar.gz
+*.enc
+*.token
+/secrets/
+*.key
+*.pem
+*.p12
+*.pfx
+
+# Runtime state
+/data/
+/storage/
+/uploads/
+/backups/
+/logs/
+/tmp/
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.log
+
+# Python and frontend tooling
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+admin-ui/node_modules/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Editors and OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

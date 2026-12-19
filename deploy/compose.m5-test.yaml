@@ -1,0 +1,75 @@
+# Dedicated disposable Linux trial. No published ports, production mounts or outbound network.
+name: bt-m5-lab
+x-runtime: &runtime
+  image: "${M5_IMAGE:?supply an isolated test image}"
+  pull_policy: never
+  restart: "no"
+  user: "10001:10001"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  cpus: "0.45"
+  mem_limit: 256m
+  pids_limit: 64
+  tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777"]
+  logging:
+    driver: local
+    options:
+      max-size: "1m"
+      max-file: "2"
+x-env: &env
+  BOT_TRANSFER_DATA: /lab/storage
+  BOT_TRANSFER_BASE_URL: http://127.0.0.1:28080
+  BOT_TRANSFER_MASTER_KEY_FILE: /lab-master
+  BOT_TRANSFER_MASTER_KEY_FINGERPRINT: "${M5_FINGERPRINT:?set the test key fingerprint}"
+  BOT_TRANSFER_REQUIRE_ENCRYPTION: "1"
+  BOT_TRANSFER_ARCHIVE_ENABLED: "0"
+  BOT_TRANSFER_ARCHIVE_TOKEN_FILE: ""
+  BOT_TRANSFER_MIN_FREE_BYTES: "1048576"
+  BOT_TRANSFER_REQUEST_BURST: "60"
+  BOT_TRANSFER_REQUEST_RATE: "5"
+  M5_ISOLATED_TRIAL: "1"
+services:
+  api:
+    <<: *runtime
+    network_mode: none
+    environment: *env
+    volumes:
+      - lab-data:/lab
+      - ./keys/master:/lab-master:ro
+    command: ["python","-m","uvicorn","bot_transfer.app:create_app","--factory","--host","127.0.0.1","--port","28080","--no-access-log","--no-proxy-headers","--limit-concurrency","32"]
+    healthcheck:
+      test: ["CMD","python","-c","import http.client as h; c=h.HTTPConnection('127.0.0.1',28080,timeout=3); c.request('GET','/openapi.json'); assert c.getresponse().status==200"]
+      interval: 15s
+      start_interval: 2s
+      start_period: 15s
+      timeout: 5s
+      retries: 4
+  admin:
+    <<: *runtime
+    network_mode: service:api
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      <<: *env
+      BOT_TRANSFER_ADMIN_TOKEN_FILE: /lab-admin
+    volumes:
+      - lab-data:/lab
+      - ./keys/master:/lab-master:ro
+      - ./keys/admin:/lab-admin:ro
+    command: ["python","-m","uvicorn","bot_transfer.admin_app:create_admin_app","--factory","--host","127.0.0.1","--port","28081","--no-access-log","--no-proxy-headers"]
+    healthcheck:
+      test: ["CMD","python","-c","import http.client as h; c=h.HTTPConnection('127.0.0.1',28081,timeout=3); c.request('GET','/'); assert c.getresponse().status==200"]
+      interval: 15s
+      start_interval: 2s
+      start_period: 15s
+      timeout: 5s
+      retries: 4
+volumes:
+  lab-data:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=64m,uid=10001,gid=10001,mode=0700,noexec,nosuid,nodev"

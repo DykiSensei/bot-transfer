@@ -1,0 +1,7 @@
+**
+!requirements.txt
+!bot_transfer/
+!bot_transfer/*.py
+!bot_transfer/schema.sql
+!bot_transfer/migrations/*.sql
+!bot_transfer/static/**

@@ -1,0 +1,6 @@
+cryptography==51.0.1
+fastapi==0.141.1
+pydantic==2.14.4
+python-multipart==0.0.37
+starlette==1.11.1
+uvicorn==0.52.1
