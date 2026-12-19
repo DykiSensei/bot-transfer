@@ -731,6 +731,7 @@ def run_gc(
         expired_tickets = db.execute(
             "DELETE FROM tickets WHERE expires_at <= ?", (ts,)
         ).rowcount
+        db.execute("DELETE FROM upload_tickets WHERE expires_at <= ?", (ts,))
         expired_uploads = db.execute(
             "DELETE FROM uploads WHERE expires_at <= ?", (ts,)
         ).rowcount

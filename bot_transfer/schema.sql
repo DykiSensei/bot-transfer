@@ -1,5 +1,5 @@
 -- SQLite 3.37+. Open a fresh connection with foreign_keys=ON before running.
--- Schema version 6 (M6: Remote MCP OAuth 2.1, one-time approvals, and OAuth-backed tickets).
+-- Schema version 7 (M7: Upload tickets for MCP binary & large file uploads).
 BEGIN IMMEDIATE;
 
 CREATE TABLE IF NOT EXISTS clients (
@@ -223,6 +223,19 @@ CREATE INDEX IF NOT EXISTS tickets_key_space ON tickets(key_id, space_id);
 CREATE INDEX IF NOT EXISTS tickets_oauth_space ON tickets(oauth_grant_id, space_id);
 CREATE INDEX IF NOT EXISTS tickets_expiry ON tickets(expires_at);
 
+CREATE TABLE IF NOT EXISTS upload_tickets (
+    token_hash TEXT PRIMARY KEY
+        CHECK (length(token_hash) = 64 AND token_hash NOT GLOB '*[^0-9a-f]*'),
+    key_id TEXT REFERENCES api_keys(id),
+    oauth_grant_id TEXT REFERENCES oauth_grants(id) ON DELETE CASCADE,
+    client_id TEXT NOT NULL REFERENCES clients(id),
+    space_id TEXT NOT NULL REFERENCES spaces(id),
+    expires_at INTEGER NOT NULL,
+    CHECK ((key_id IS NOT NULL AND oauth_grant_id IS NULL) OR (key_id IS NULL AND oauth_grant_id IS NOT NULL))
+) STRICT;
+CREATE INDEX IF NOT EXISTS upload_tickets_expiry ON upload_tickets(expires_at);
+CREATE INDEX IF NOT EXISTS upload_tickets_client_space ON upload_tickets(client_id, space_id);
+
 CREATE TABLE IF NOT EXISTS trash (
     id TEXT PRIMARY KEY,
     space_id TEXT NOT NULL REFERENCES spaces(id),
@@ -279,6 +292,10 @@ BEGIN
     WHERE client_id = OLD.client_id
       AND space_id = OLD.space_id
       AND OLD.can_write = 1;
+    DELETE FROM upload_tickets
+    WHERE client_id = OLD.client_id
+      AND space_id = OLD.space_id
+      AND OLD.can_write = 1;
 END;
 
 CREATE TRIGGER IF NOT EXISTS remove_readonly_uploads
@@ -286,6 +303,7 @@ AFTER UPDATE OF can_write ON grants WHEN NEW.can_write = 0 AND OLD.can_write = 1
 BEGIN
     DELETE FROM uploads WHERE client_id = OLD.client_id AND space_id = OLD.space_id;
     DELETE FROM upload_sessions WHERE client_id = OLD.client_id AND space_id = OLD.space_id;
+    DELETE FROM upload_tickets WHERE client_id = OLD.client_id AND space_id = OLD.space_id;
 END;
 
 CREATE TRIGGER IF NOT EXISTS remove_expired_grant_tickets_on_regrant
@@ -305,6 +323,7 @@ CREATE TRIGGER IF NOT EXISTS remove_revoked_key_tickets
 AFTER UPDATE OF revoked_at ON api_keys WHEN NEW.revoked_at IS NOT NULL
 BEGIN
     DELETE FROM tickets WHERE key_id = OLD.id;
+    DELETE FROM upload_tickets WHERE key_id = OLD.id;
 END;
 
 CREATE TRIGGER IF NOT EXISTS remove_disabled_client_capabilities
@@ -315,6 +334,7 @@ BEGIN
        OR oauth_grant_id IN (SELECT id FROM oauth_grants WHERE bt_client_id = OLD.id);
     DELETE FROM uploads WHERE client_id = OLD.id;
     DELETE FROM upload_sessions WHERE client_id = OLD.id;
+    DELETE FROM upload_tickets WHERE client_id = OLD.id;
     DELETE FROM mcp_approvals WHERE client_id = OLD.id;
     DELETE FROM oauth_codes WHERE bt_client_id = OLD.id;
     UPDATE oauth_grants
@@ -329,6 +349,7 @@ CREATE TRIGGER IF NOT EXISTS remove_revoked_oauth_grant_capabilities
 AFTER UPDATE OF revoked_at ON oauth_grants WHEN NEW.revoked_at IS NOT NULL
 BEGIN
     DELETE FROM tickets WHERE oauth_grant_id = OLD.id;
+    DELETE FROM upload_tickets WHERE oauth_grant_id = OLD.id;
     UPDATE oauth_tokens
     SET revoked_at = coalesce(revoked_at, NEW.revoked_at)
     WHERE grant_id = OLD.id;
@@ -386,5 +407,5 @@ CREATE TABLE runtime_state (
     name TEXT PRIMARY KEY,
     value TEXT NOT NULL
 ) STRICT;
-PRAGMA user_version = 6;
+PRAGMA user_version = 7;
 COMMIT;

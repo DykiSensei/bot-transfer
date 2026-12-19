@@ -303,7 +303,7 @@ def _restore_stream(raw, target_root, final, verify_decrypt):
         if fk_errors:
             raise RuntimeError(f"restored database has {len(fk_errors)} FK errors")
         schema_version = conn.execute("PRAGMA user_version").fetchone()[0]
-        if schema_version not in (4, 5, 6) or schema_version != manifest["schema_version"]:
+        if schema_version not in (4, 5, 6, 7) or schema_version != manifest["schema_version"]:
             raise ValueError("unsupported backup schema")
         table = "online_objects" if schema_version >= 5 else "objects"
         actual = dict(conn.execute(f"SELECT sha256,size FROM {table}"))
@@ -333,6 +333,8 @@ def _restore_stream(raw, target_root, final, verify_decrypt):
                 conn.execute("DELETE FROM mcp_approvals")
                 conn.execute("DELETE FROM oauth_grants")
                 conn.execute("DELETE FROM oauth_clients")
+            if schema_version >= 7:
+                conn.execute("DELETE FROM upload_tickets")
             audit.record(
                 conn,
                 action="admin.restore",

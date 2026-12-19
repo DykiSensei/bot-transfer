@@ -2,21 +2,27 @@
 
 **面向多 AI 助手的轻量、自托管、加密文件协作与版本交接服务。**
 
-你负责分配任务与授权，多个 AI 助手（GPT、Claude、OpenClaw 或任意支持 HTTP `GET` / `POST` 的客户端）通过统一 HTTPS 协议自主拉取快照、提交修改并交接成果，无需手工转发文件或让各端互相直连。
+你负责分配任务与授权，多个 AI 助手（GPT、Claude、Grok、OpenClaw 或任意支持远程 MCP / HTTP `GET` / `POST` 的客户端）通过统一 HTTPS 协议自主拉取快照、上传成果、提交修改并交接版本，无需手工转发文件或让各端互相直连。
 
 ---
 
 ## 为什么做 Bot Transfer？
 
-当你在多个 AI 工具之间接力完成一个项目时（例如让一个助手写代码、另一个审查重构、内网助手拉下来跑测试），通常需要反复打包、下载、粘贴上下文和人工对齐版本。
+> **你是否开了一堆 AI 订阅，结果各种 Bot 互不互通？**
 
-Bot Transfer 提供一个极简的中心化版本协作层：
+很多人手里同时开着好几个 AI 订阅——云端有 GPT（如 Dots）、Claude（如 Duet）、Grok 等各有所长的助手，自己本地或内网还跑着个人 OpenClaw。问题在于，这些平台彼此都是信息孤岛：
 
-1. **开发**：你让 `gpt` 开发 `alpha` 项目的新功能。它读取固定入口 `/index.json`，上传源码与 `HANDOFF.md`，原子提交为 `r38`。
-2. **审查**：你让 `claude` 审查 `r38`。它直接拉取 `diff.json` 或 `bundle.txt` 阅读变更，提交修复生成 `r39`。
-3. **测试**：你让内网 `claw` 主动连接服务，下载 `r39`（单文件直链或 `archive.zip`）在本地跑回归，再将报告写回 `reports/` 目录。
+- GPT 写完的方案、源码或生成的资料，Claude 看不到；
+- Claude 审查重构后的改动，Grok 和本地环境拿不到；
+- 你想让自己的 OpenClaw 拉下来跑测试、处理大文件或顺手归档到本地 NAS，只能自己反复打包、下载、上传、贴上下文、手动对齐版本号。
 
-全程只需标准 `GET` / `POST` 与 `Authorization: Bearer <API_KEY>`，新增任意客户端无需改动服务端代码。
+**Bot Transfer 就是为了补上这个缺口而生的**——它不替代任何 AI 平台，而是给你名下所有不同厂商的 Bot 建一个极简、可控、带版本历史的**自托管协作中转站**：
+
+1. **云端协作（远程 MCP + OAuth 2.1）**：GPT Dots、Claude Duet 等云端助手直接连接 `https://files.example.com/mcp`，通过浏览器一次性授权码完成绑定（长期密钥不进模型上下文），即可自主浏览快照、读代码包、提交文本修改，并通过临时票据下载或上传最大 **5 GiB** 的二进制大文件。
+2. **多端接力（版本控制 + 3-Way 自动合并）**：`gpt` 提交 `r38` 与 `HANDOFF.md` → `claude` 拉取 `diff.json` 或 `bundle.txt` 审查修复生成 `r39` → `grok` 补充调研与文档生成 `r40`，不同路径的并发修改自动合并，同路径冲突返回 `409` 绝不静默覆盖。
+3. **内网闭环（个人 OpenClaw）**：你的内网 `claw` 主动出站连接服务拉取 `r40` 跑本地回归并写回 `reports/` 目录，还能按需定时将历史快照拉走归档到家里 NAS。
+
+全程只需标准远程 MCP 或 HTTP `GET` / `POST`，每多接一个新 Bot 都不需要改一行服务端代码。
 
 ---
 
@@ -33,7 +39,7 @@ Bot Transfer 提供一个极简的中心化版本协作层：
 - **幂等重试与无损恢复**：独立 `commit_requests` 表支持超时安全重放；删除文件默认进入 30 天软删除回收站；管理员整空间回滚生成新版本 `head + 1`，保留全部历史。
 
 ### 通用大文件、远程 MCP 与 AI 友好读取
-- **远程 MCP（Streamable HTTP + OAuth 2.1）**：可选开启 `https://files.example.com/mcp`，原生适配 ChatGPT / Claude 等云端 AI 客户端；采用**一次性管理员授权码**（公网无常驻密码）+ PKCE 签发短期轮换令牌，**长期密钥永不进入模型上下文**，并可在管理面板一键撤销（详见 [docs/MCP.md](docs/MCP.md)）。
+- **远程 MCP（Streamable HTTP + OAuth 2.1）**：可选开启 `https://files.example.com/mcp`，原生适配 ChatGPT / Claude 等云端 AI 客户端；采用**一次性管理员授权码**（公网无常驻密码）+ PKCE 签发短期轮换令牌，**长期密钥永不进入模型上下文**；支持直接读写文本与通过临时票据上传/下载最大 **5 GiB** 的二进制大文件，并可在管理面板一键撤销（详见 [docs/MCP.md](docs/MCP.md)）。
 - **分片断点续传**：小文本（≤ 1 MiB）随 JSON 内联提交，≤ 32 MiB 二进制单次上传，最大 **5 GiB** 大文件支持分片断点续传（每片 4 KiB–16 MiB），中断后查进度仅补传缺失分片。
 - **多种安全下载方式**：认证直链（支持 HTTP `Range`）、10 分钟纯 URL 临时票据（适配不支持自定义 Header 的下载器）、增量 `diff.json`、权限隔离的 `archive.zip`（≤ 256 MiB）以及一键合并可读文本 `bundle.txt`（前置权限过滤，自动跳过二进制、依赖目录和 `.env`/密钥等敏感配置并 UTF-8 安全截断）。
 - **开箱即用的 Agent 发现**：内置公开 `GET /skill.md` 操作指南与 `GET /openapi.json` 接口定义。
@@ -76,7 +82,7 @@ flowchart LR
         Nginx["Nginx HTTPS 反向代理\n(TLS / IP 限流 / 关闭路径日志)"]
         API["FastAPI 业务服务\n127.0.0.1:18080\n(REST 4.0 + 可选 MCP/OAuth 2.1)"]
         Panel["隔离管理服务 + Vue 3 面板\n127.0.0.1:18081\n(仅回环 / 短期会话 / 二次确认)"]
-        Store["持久化存储卷\nSQLite WAL (v6) + BTENC1 密文对象"]
+        Store["持久化存储卷\nSQLite WAL (v7) + BTENC1 密文对象"]
         Secrets["独立只读密钥目录\nmaster.key / admin.token"]
     end
 
@@ -221,7 +227,7 @@ ssh -N -L 18081:127.0.0.1:18081 user@your-server
 
 ```text
 bot_transfer/        # FastAPI 核心服务、远程 MCP/OAuth 2.1、加密、审计、限流、巡检、归档与 CLI
-  migrations/        # SQLite 顺序迁移脚本（v1 -> v6）
+  migrations/        # SQLite 顺序迁移脚本（v1 -> v7）
   static/admin/      # 编译后的 Vue 3 管理面板静态产物
 admin-ui/            # 管理面板源码（Vue 3 + TypeScript + Vite）
 deploy/              # Nginx 反向代理模板、Restic 备份脚本与隔离测试 Compose
@@ -235,7 +241,7 @@ tests/               # 单元测试、迁移测试、远程 MCP/OAuth 测试与�
 - [架构与设计概览](docs/ARCHITECTURE.md)
 - [HTTP API 协议（4.0）与请求示例](docs/API.md)
 - [远程 MCP（Streamable HTTP + OAuth 2.1）接入指南](docs/MCP.md)
-- [数据库设计与一致性规则（Schema v6）](docs/DATABASE.md) · [SQLite 建库脚本](bot_transfer/schema.sql)
+- [数据库设计与一致性规则（Schema v7）](docs/DATABASE.md) · [SQLite 建库脚本](bot_transfer/schema.sql)
 - [本地开发与全量 CLI 管理手册](docs/CLI.md)
 - [生产运维、静态加密、管理面板与备份恢复](docs/OPERATIONS.md)
 - [可选特色：内网 / OpenClaw 主动拉取与 NAS 归档](docs/ARCHIVE.md)

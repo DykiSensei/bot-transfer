@@ -65,10 +65,23 @@ docker compose exec -T api python -m bot_transfer.cli grant claude alpha write
 | `get_diff` | 只读 | 对比两个版本间的新增、修改与删除清单 |
 | `get_history` | 只读 | 查看版本历史（需全空间读权限） |
 | `get_usage` | 只读 | 查看空间去重占用与配额余量（需全空间读权限） |
-| `commit_changes` | 写入 | 原子提交 1–100 项 `write` / `mkdir` / `move` / `delete`，支持 3-Way 自动合并与幂等重试 |
+| `commit_changes` | 写入 | 原子提交 1–100 项 `write`（UTF-8 `content` 或大文件 `upload_id`）/ `mkdir` / `move` / `delete`，支持 3-Way 自动合并与幂等重试 |
 | `list_trash` | 只读 | 查看当前可见的 30 天回收站条目 |
 | `restore_trash` | 写入 | 从回收站恢复文件并生成新版本 |
 | `create_download_ticket` | 只读 | 为大文件或二进制文件签发 10 分钟纯 URL 下载票据 `/d/{token}` |
+| `create_upload_ticket` | 写入 | 为二进制或大文件签发临时纯 URL 上传票据 `/u/{token}`（单次最高 32 MiB，分片续传最高 5 GiB），上传后把返回的 `upload_id` 传入 `commit_changes` |
+
+### 通过 MCP 上传二进制与大文件（≤ 32 MiB 单次 / ≤ 5 GiB 分片）
+
+为避免把大文件或二进制塞进模型上下文、同时不向模型暴露长期 API Key，上传采用与下载票据 `/d/{token}` 对称的**临时上传票据 `/u/{token}`**（默认 15 分钟有效，仅限目标空间写入权限，撤权立即失效）：
+
+1. 模型调用 MCP 工具 `create_upload_ticket(space="projects/alpha")`，获取 `upload_url`（`https://.../u/{token}`）和 `chunked_init_url`（`https://.../u/{token}/init`）。
+2. **≤ 32 MiB 单次上传**：直接向 `upload_url` 发送 `HTTP POST`（支持原始二进制字节流或 `multipart/form-data` 的 `file` 字段，无需 `Authorization` 头），响应返回 `upload_id`。
+3. **> 32 MiB 至 5 GiB 分片断点续传**：
+   - `POST {chunked_init_url}`（JSON：`total_size`、`sha256`、可选 `chunk_size`）获取 `session_id`、`part_url_template`、`complete_url`；
+   - 逐片 `POST` 原始字节至 `part_url_template`（每片 4 KiB–16 MiB，支持 `GET status_url` 断点续传）；
+   - `POST {complete_url}` 完成流式拼装与 SHA-256 校验，响应返回 `upload_id`。
+4. 模型调用 `commit_changes`，在 `changes` 中用 `{"action": "write", "path": "assets/report.pdf", "upload_id": "up_..."}` 完成原子提交。
 
 ## 4. 查看与即时撤销
 
@@ -78,4 +91,4 @@ docker compose exec -T api python -m bot_transfer.cli grant claude alpha write
   docker compose exec -T api python -m bot_transfer.cli mcp-list
   docker compose exec -T api python -m bot_transfer.cli mcp-revoke <grant_id>
   ```
-- **级联生效**：撤销 MCP 授权、通过 `POST /oauth/revoke` 注销、停用 Bot 身份（`client-disable`）或执行 `cli restore` 恢复备份时，关联的 Access Token、Refresh Token 以及由该连接签发的 `/d/{token}` 临时票据均**立即失效**。
+- **级联生效**：撤销 MCP 授权、通过 `POST /oauth/revoke` 注销、停用 Bot 身份（`client-disable`）、撤销写权限或执行 `cli restore` 恢复备份时，关联的 Access Token、Refresh Token 以及由该连接签发的 `/d/{token}` 下载票据与 `/u/{token}` 上传票据均**立即失效**。

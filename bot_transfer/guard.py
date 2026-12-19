@@ -15,7 +15,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from . import archive, audit, oauth
+from . import archive, audit, oauth, uploads
 from .access import Identity, authenticate
 from .db import transaction
 from .pressure import ContentBusy, content_lock
@@ -44,6 +44,11 @@ def _verify(root: Path, path: str, key: str, origin: str = "") -> Identity:
     if path.startswith("/api/archive/"):
         archive.authorize(key)
         return Identity(archive.ACTOR, "archive")
+    if path.startswith("/u/"):
+        parts = path.split("/", 3)
+        token = parts[2] if len(parts) > 2 else ""
+        who, _ = uploads.resolve_upload_ticket(root, token)
+        return who
     with transaction(root) as db:
         if path.startswith("/d/"):
             row = db.execute(
@@ -127,7 +132,7 @@ class Budget:
 def category(path):
     if path.startswith("/api/archive/"):
         return "archive"
-    if path.startswith("/api/upload"):
+    if path.startswith(("/api/upload", "/u/")):
         return "upload"
     if "/files/" in path or path.startswith("/d/"):
         return "download"
@@ -239,7 +244,7 @@ class RequestGuard:
                 else:
                     key = (
                         ""
-                        if path.startswith("/d/")
+                        if path.startswith(("/d/", "/u/"))
                         else credential(await bearer(Request(scope)))
                     )
                 actor = await run_in_threadpool(
@@ -252,9 +257,14 @@ class RequestGuard:
                 acquired = True
                 remaining = MIB
                 if post:
-                    if path == "/api/upload":
+                    if path == "/api/upload" or (
+                        path.startswith("/u/") and path.count("/") == 2
+                    ):
                         remaining = MAX_FILE + MIB
-                    elif path.startswith("/api/uploads/") and "/parts/" in path:
+                    elif (
+                        path.startswith(("/api/uploads/", "/u/"))
+                        and "/parts/" in path
+                    ):
                         remaining = MAX_CHUNK_SIZE
                     length = Headers(scope=scope).get("content-length")
                     if length is not None:

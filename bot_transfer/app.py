@@ -2,6 +2,7 @@
 
 import json
 import os
+import tempfile
 from pathlib import Path
 from typing import Annotated
 from urllib.parse import parse_qsl, urlsplit
@@ -449,6 +450,106 @@ def create_app(root: Path | None = None, base_url: str | None = None) -> FastAPI
     @app.get("/d/{token}", response_class=FileResponse, responses=BINARY_RESPONSE)
     def temporary_download(token: str, request: Request):
         return reads.redeem(root, token, request.headers.get("range"))
+
+    # --- Short-lived pure-URL upload tickets (/u/{token}) for binary & large files (up to 5 GiB) ---
+
+    @app.post("/u/{token}", include_in_schema=False)
+    async def ticket_upload_single(
+        token: str,
+        request: Request,
+        size: Annotated[int | None, Query(ge=0)] = None,
+        sha256: Digest | None = None,
+    ) -> Uploaded:
+        who, space_id = await run_in_threadpool(uploads.resolve_upload_ticket, root, token)
+        ctype = request.headers.get("content-type", "").lower()
+        if "multipart/form-data" in ctype:
+            form = await request.form()
+            file_obj = form.get("file")
+            if file_obj is None or not hasattr(file_obj, "file"):
+                raise HTTPException(422, "missing multipart 'file' field")
+            raw_size = form.get("size")
+            if raw_size is not None and str(raw_size) != "":
+                try:
+                    size = int(str(raw_size))
+                except ValueError as exc:
+                    raise HTTPException(422, "invalid size") from exc
+                if size < 0:
+                    raise HTTPException(422, "size must be non-negative")
+            raw_sha = form.get("sha256")
+            if raw_sha is not None and str(raw_sha) != "":
+                sha256 = str(raw_sha)
+            return await run_in_threadpool(
+                commits.stage, root, who, space_id, file_obj.file, size, sha256
+            )
+
+        with tempfile.SpooledTemporaryFile(max_size=1024 * 1024) as buf:
+            async for chunk in request.stream():
+                buf.write(chunk)
+            buf.seek(0)
+            return await run_in_threadpool(
+                commits.stage, root, who, space_id, buf, size, sha256
+            )
+
+    @app.post("/u/{token}/init", include_in_schema=False)
+    async def ticket_upload_init(token: str, request: Request):
+        who, space_id = await run_in_threadpool(uploads.resolve_upload_ticket, root, token)
+        try:
+            raw = await request.json()
+            if not isinstance(raw, dict):
+                raise TypeError("expected JSON object")
+            payload = {
+                "space": space_id,
+                "total_size": raw.get("total_size"),
+                "sha256": raw.get("sha256"),
+                **({"chunk_size": raw["chunk_size"]} if "chunk_size" in raw else {}),
+            }
+            body = UploadInitRequest.model_validate(payload)
+        except Exception as exc:
+            raise HTTPException(422, str(exc)) from exc
+        sess = await run_in_threadpool(uploads.init_session, root, who, body)
+        base = f"{origin}/u/{token}/sessions/{sess.session_id}"
+        return {
+            **sess.model_dump(),
+            "status_url": base,
+            "part_url_template": f"{base}/parts/{{part_number}}",
+            "complete_url": f"{base}/complete",
+            "abort_url": f"{base}/abort",
+        }
+
+    @app.get("/u/{token}/sessions/{session_id}", include_in_schema=False)
+    def ticket_upload_status(token: str, session_id: SessionId) -> UploadSession:
+        who, space_id = uploads.resolve_upload_ticket(root, token)
+        uploads.check_session_space(root, session_id, who.client, space_id)
+        return uploads.get_session(root, who, session_id)
+
+    @app.post("/u/{token}/sessions/{session_id}/parts/{part_number}", include_in_schema=False)
+    async def ticket_upload_part(
+        token: str,
+        session_id: SessionId,
+        part_number: int,
+        request: Request,
+        sha256: Digest | None = None,
+    ) -> UploadPartResult:
+        if part_number < 1 or part_number > 10000:
+            raise HTTPException(422, "part_number out of range")
+        who, space_id = await run_in_threadpool(uploads.resolve_upload_ticket, root, token)
+        await run_in_threadpool(uploads.check_session_space, root, session_id, who.client, space_id)
+        data = await request.body()
+        return await run_in_threadpool(
+            uploads.put_part, root, who, session_id, part_number, data, sha256
+        )
+
+    @app.post("/u/{token}/sessions/{session_id}/complete", include_in_schema=False)
+    def ticket_upload_complete(token: str, session_id: SessionId) -> Uploaded:
+        who, space_id = uploads.resolve_upload_ticket(root, token)
+        uploads.check_session_space(root, session_id, who.client, space_id)
+        return uploads.complete_session(root, who, session_id)
+
+    @app.post("/u/{token}/sessions/{session_id}/abort", include_in_schema=False)
+    def ticket_upload_abort(token: str, session_id: SessionId) -> UploadAborted:
+        who, space_id = uploads.resolve_upload_ticket(root, token)
+        uploads.check_session_space(root, session_id, who.client, space_id)
+        return uploads.abort_session(root, who, session_id)
 
     @app.get("/api/archive/pending")
     def archive_pending(key: Key):

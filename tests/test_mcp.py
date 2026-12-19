@@ -232,6 +232,7 @@ def test_mcp_oauth_full_lifecycle_and_tools(tmp_path, monkeypatch, capsys):
             "list_spaces", "list_files", "read_file", "read_bundle",
             "get_diff", "get_history", "get_usage", "commit_changes",
             "list_trash", "restore_trash", "create_download_ticket",
+            "create_upload_ticket",
         } <= tool_names
 
         # 8. Execute MCP tools as gpt (encrypted at rest!)
@@ -442,9 +443,9 @@ def test_mcp_oauth_full_lifecycle_and_tools(tmp_path, monkeypatch, capsys):
     restore_dir = tmp_path / "m6-restored"
     create_backup(tmp_path, archive_file, archive_key=backup_key)
     res = restore_backup(archive_file, restore_dir, archive_key=backup_key)
-    assert res.schema_version == 6 and res.integrity == "ok"
+    assert res.schema_version == 7 and res.integrity == "ok"
     with transaction(restore_dir) as db:
-        for tbl in ("oauth_tokens", "oauth_codes", "mcp_approvals", "oauth_grants", "oauth_clients"):
+        for tbl in ("oauth_tokens", "oauth_codes", "mcp_approvals", "oauth_grants", "oauth_clients", "upload_tickets"):
             assert db.execute(f"SELECT count(*) FROM {tbl}").fetchone()[0] == 0
 
 
@@ -522,3 +523,130 @@ def test_mcp_oauth_security_edge_cases_and_cli(tmp_path, monkeypatch, capsys):
 
         cli_main(["client-disable", "bot1"])
         assert _rpc(api, oauth3["access_token"], "ping", {}).status_code == 401
+
+
+def test_mcp_upload_ticket_single_and_chunked_with_revocation(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("BOT_TRANSFER_DATA", str(tmp_path))
+    monkeypatch.setenv("BOT_TRANSFER_MCP_ENABLED", "1")
+    monkeypatch.setenv("BOT_TRANSFER_MASTER_KEY", generate_master_key())
+
+    cli_main(["project-add", "alpha"])
+    cli_main(["client-add", "gpt"])
+    cli_main(["client-add", "reader"])
+    _ = capsys.readouterr()
+    cli_main(["grant", "gpt", "alpha", "write"])
+    cli_main(["grant", "reader", "alpha", "read"])
+
+    app = create_app(root=tmp_path, base_url=ORIGIN)
+    with TestClient(app, base_url=ORIGIN) as api:
+        cli_main(["mcp-approve", "gpt", "--label", "UploadTest"])
+        gpt_code = capsys.readouterr().out.strip()
+        cli_main(["mcp-approve", "reader", "--label", "ReadOnly"])
+        reader_code = capsys.readouterr().out.strip()
+
+        gpt_oauth = _complete_oauth(api, gpt_code, client_name="GPT")
+        reader_oauth = _complete_oauth(api, reader_code, client_name="Reader")
+        gpt_tok = gpt_oauth["access_token"]
+        reader_tok = reader_oauth["access_token"]
+
+        # 1. Read-only identity cannot create upload tickets
+        ro_res = _rpc(
+            api, reader_tok, "tools/call",
+            {"name": "create_upload_ticket", "arguments": {"space": "alpha"}},
+        ).json()["result"]
+        assert ro_res["isError"] and "403" in ro_res["content"][0]["text"]
+
+        # 2. Writer creates upload ticket -> raw binary POST + multipart POST + commit_changes(upload_id)
+        ut = json.loads(
+            _rpc(
+                api, gpt_tok, "tools/call",
+                {"name": "create_upload_ticket", "arguments": {"space": "alpha", "ttl_seconds": 600}},
+            ).json()["result"]["content"][0]["text"]
+        )
+        u_path = urlsplit(ut["upload_url"]).path
+        init_path = urlsplit(ut["chunked_init_url"]).path
+
+        raw_blob = b"\x00\x89PNG\r\n\x1a\n" + secrets.token_bytes(2048)
+        raw_sha = hashlib.sha256(raw_blob).hexdigest()
+        up_raw = api.post(
+            f"{u_path}?sha256={raw_sha}&size={len(raw_blob)}",
+            content=raw_blob,
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        assert up_raw.status_code == 200
+        up_raw_id = up_raw.json()["upload_id"]
+
+        mp_blob = b"%PDF-1.7\n" + secrets.token_bytes(1024)
+        mp_sha = hashlib.sha256(mp_blob).hexdigest()
+        up_mp = api.post(
+            u_path,
+            data={"size": str(len(mp_blob)), "sha256": mp_sha},
+            files={"file": ("doc.pdf", mp_blob, "application/pdf")},
+        )
+        assert up_mp.status_code == 200
+        up_mp_id = up_mp.json()["upload_id"]
+
+        # 3. Resumable chunked upload via upload ticket (multi-part, simulates large file up to 5 GiB)
+        big_blob = secrets.token_bytes(40000)
+        big_sha = hashlib.sha256(big_blob).hexdigest()
+        chunk_size = 16384
+        parts = [big_blob[i : i + chunk_size] for i in range(0, len(big_blob), chunk_size)]
+        assert len(parts) == 3
+
+        init_res = api.post(
+            init_path,
+            json={"total_size": len(big_blob), "sha256": big_sha, "chunk_size": chunk_size},
+        )
+        assert init_res.status_code == 200
+        sess = init_res.json()
+        for idx, chunk in enumerate(parts, 1):
+            p_path = urlsplit(sess["part_url_template"].format(part_number=idx)).path
+            pr = api.post(
+                f"{p_path}?sha256={hashlib.sha256(chunk).hexdigest()}",
+                content=chunk,
+                headers={"Content-Type": "application/octet-stream"},
+            )
+            assert pr.status_code == 200
+        st = api.get(urlsplit(sess["status_url"]).path)
+        assert st.status_code == 200 and st.json()["received_parts"] == [1, 2, 3]
+        comp = api.post(urlsplit(sess["complete_url"]).path)
+        assert comp.status_code == 200 and comp.json()["sha256"] == big_sha
+        big_up_id = comp.json()["upload_id"]
+
+        # 4. Commit all three binary files atomically via MCP commit_changes(upload_id=...)
+        committed = _rpc(
+            api, gpt_tok, "tools/call",
+            {
+                "name": "commit_changes",
+                "arguments": {
+                    "space": "alpha",
+                    "base_revision": 0,
+                    "request_id": "mcp-bin-commit-1",
+                    "message": "Upload PNG, PDF, and chunked binary via MCP",
+                    "changes": [
+                        {"action": "write", "path": "assets/img.png", "upload_id": up_raw_id},
+                        {"action": "write", "path": "assets/doc.pdf", "upload_id": up_mp_id},
+                        {"action": "write", "path": "assets/large.bin", "upload_id": big_up_id},
+                    ],
+                },
+            },
+        ).json()["result"]
+        assert not committed["isError"]
+        assert json.loads(committed["content"][0]["text"])["revision"] == 1
+
+        # 5. Reader downloads the chunked binary via download ticket and verifies byte-for-byte SHA-256
+        dt = json.loads(
+            _rpc(
+                api, reader_tok, "tools/call",
+                {"name": "create_download_ticket", "arguments": {"space": "alpha", "path": "assets/large.bin"}},
+            ).json()["result"]["content"][0]["text"]
+        )
+        dl = api.get(urlsplit(dt["url"]).path)
+        assert dl.status_code == 200 and dl.content == big_blob
+
+        # 6. Revoking OAuth grant immediately kills the upload ticket (404) & audit never leaks /u/{token}
+        assert api.post("/oauth/revoke", data={"token": gpt_oauth["refresh_token"]}).status_code == 200
+        assert api.post(u_path, content=b"nope").status_code == 404
+        with transaction(tmp_path) as db:
+            raw_audit = json.dumps([list(r) for r in db.execute("SELECT * FROM audit_events")])
+            assert u_path not in raw_audit

@@ -12,7 +12,7 @@ _SECRET_PATTERNS = (
     (re.compile(r"\bmcs_[A-Za-z0-9_-]{8,}"), "mcs_[REDACTED]"),
     (re.compile(r"Bearer\s+\S+", re.IGNORECASE), "Bearer [REDACTED]"),
     (re.compile(r"\bbt_[A-Za-z0-9_-]{8,}"), "bt_[REDACTED]"),
-    (re.compile(r"/d/[A-Za-z0-9_-]{8,}"), "/d/[REDACTED]"),
+    (re.compile(r"/[du]/[A-Za-z0-9_-]{8,}"), "/[REDACTED_TICKET]"),
 )
 
 

@@ -177,19 +177,20 @@ def test_migrate_v1_database_preserves_all_m1_state(tmp_path, monkeypatch, capsy
     with pytest.raises(RuntimeError, match="migrate"):
         create_app(root=tmp_path, base_url=ORIGIN)
 
-    # Run CLI migration through v6, retaining each pre-step backup.
+    # Run CLI migration through v7, retaining each pre-step backup.
     main(["migrate"])
     out = capsys.readouterr().out.strip()
-    assert "migrated to version 6" in out
+    assert "migrated to version 7" in out
 
     v1_backups = list((tmp_path / "backups").glob("metadata-v1-*.sqlite3"))
     v2_backups = list((tmp_path / "backups").glob("metadata-v2-*.sqlite3"))
     v3_backups = list((tmp_path / "backups").glob("metadata-v3-*.sqlite3"))
     v4_backups = list((tmp_path / "backups").glob("metadata-v4-*.sqlite3"))
     v5_backups = list((tmp_path / "backups").glob("metadata-v5-*.sqlite3"))
-    assert all(len(b) == 1 for b in (v1_backups, v2_backups, v3_backups, v4_backups, v5_backups))
+    v6_backups = list((tmp_path / "backups").glob("metadata-v6-*.sqlite3"))
+    assert all(len(b) == 1 for b in (v1_backups, v2_backups, v3_backups, v4_backups, v5_backups, v6_backups))
     for ver, bpath in enumerate(
-        (v1_backups[0], v2_backups[0], v3_backups[0], v4_backups[0], v5_backups[0]), 1
+        (v1_backups[0], v2_backups[0], v3_backups[0], v4_backups[0], v5_backups[0], v6_backups[0]), 1
     ):
         with closing(sqlite3.connect(bpath)) as bak:
             assert bak.execute("PRAGMA user_version").fetchone()[0] == ver
@@ -197,11 +198,11 @@ def test_migrate_v1_database_preserves_all_m1_state(tmp_path, monkeypatch, capsy
 
     # Re-running migrate is a safe no-op.
     main(["migrate"])
-    assert "already at version 6" in capsys.readouterr().out
+    assert "already at version 7" in capsys.readouterr().out
 
     # Verify migrated DB schema version, integrity, and FK checks.
     with transaction(tmp_path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 6
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 7
         assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
 
@@ -292,17 +293,19 @@ def test_migrate_v2_to_v3_direct(tmp_path, monkeypatch, capsys):
         create_app(root=tmp_path, base_url=ORIGIN)
 
     main(["migrate"])
-    assert "migrated to version 6" in capsys.readouterr().out
+    assert "migrated to version 7" in capsys.readouterr().out
+    assert len(list((tmp_path / "backups").glob("metadata-v6-*.sqlite3"))) == 1
     assert len(list((tmp_path / "backups").glob("metadata-v5-*.sqlite3"))) == 1
     assert len(list((tmp_path / "backups").glob("metadata-v4-*.sqlite3"))) == 1
     assert len(list((tmp_path / "backups").glob("metadata-v2-*.sqlite3"))) == 1
     assert len(list((tmp_path / "backups").glob("metadata-v3-*.sqlite3"))) == 1
     with transaction(tmp_path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 6
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 7
         assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
-        # Quota columns, upload_sessions, objects.encrypted, audit_events, and OAuth MCP tables are live.
+        # Quota columns, upload_sessions, objects.encrypted, audit_events, OAuth MCP, and upload_tickets are live.
         assert db.execute("SELECT quota_bytes FROM spaces WHERE id = 'projects/demo'").fetchone()[0] is None
         assert db.execute("SELECT count(*) FROM upload_sessions").fetchone()[0] == 0
         assert db.execute("SELECT count(*) FROM audit_events").fetchone()[0] == 0
         assert db.execute("SELECT count(*) FROM oauth_grants").fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM upload_tickets").fetchone()[0] == 0
