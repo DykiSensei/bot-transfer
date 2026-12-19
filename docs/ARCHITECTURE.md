@@ -1,6 +1,6 @@
 # Bot Transfer 架构与设计概览
 
-本文说明 Bot Transfer（协议 4.0 / Schema v5）的设计目标、工作空间模型、协作协议与安全边界。接口细节见 [HTTP API 文档](API.md)，持久化结构见[数据库设计](DATABASE.md)，部署与运维见[生产运维与安全指南](OPERATIONS.md)。
+本文说明 Bot Transfer（协议 4.0 / Schema v6）的设计目标、工作空间模型、协作协议与安全边界。接口细节见 [HTTP API 文档](API.md) 与 [远程 MCP 接入指南](MCP.md)，持久化结构见[数据库设计](DATABASE.md)，部署与运维见[生产运维与安全指南](OPERATIONS.md)。
 
 ## 1. 目标与范围
 

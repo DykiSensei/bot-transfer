@@ -111,7 +111,10 @@ curl -sS -H "Authorization: Bearer $READER_KEY" "$ORIGIN/projects/alpha/revision
 | `encrypt-migrate` | 使用已配置主密钥原地原子加密存量明文对象 |
 | `keygen-archive` | 生成独立归档令牌（`bta_...`，用于可选内网拉取归档） |
 | `archive-enable alpha` / `archive-suspend alpha` | 将指定空间加入或移出可选归档白名单 |
-| `migrate [--backup-dir 目录]` | 每步先在线备份 SQLite，再顺序迁移至 Schema v5（不含对象文件备份） |
+| `mcp-approve writer [--label 备注] [--ttl 秒]` | 为指定身份生成 5 分钟单次有效的远程 MCP OAuth 授权码（`btm_...`） |
+| `mcp-list [writer]` | 列出全部或指定身份的远程 MCP OAuth 授权记录与状态 |
+| `mcp-revoke GRANT_ID` | 永久撤销指定 MCP OAuth 授权及其访问令牌、刷新令牌和临时票据 |
+| `migrate [--backup-dir 目录]` | 每步先在线备份 SQLite，再顺序迁移至 Schema v6（不含对象文件备份） |
 | `audit-list [--limit 50] [--actor ...] [--space ...] [--action ...]` | 查询脱敏审计日志 |
 | `backup <输出文件> [--encrypt]` | 创建一致在线备份；生产严格模式要求 `--encrypt` 及独立备份密钥 |
 | `restore <归档文件> <空目标目录>` | 恢复至空目录并校验完整性和解密摘要；恢复后自动重置旧密钥、授权与运行策略 |

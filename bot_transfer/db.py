@@ -7,7 +7,7 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 MIGRATIONS: dict[int, tuple[int, str, bool]] = {
     # from_version: (to_version, filename, disable_fk_during_tx)
@@ -15,6 +15,7 @@ MIGRATIONS: dict[int, tuple[int, str, bool]] = {
     2: (3, "003_m3.sql", False),
     3: (4, "004_m4.sql", False),
     4: (5, "005_m5.sql", False),
+    5: (6, "006_m6.sql", False),
 }
 
 

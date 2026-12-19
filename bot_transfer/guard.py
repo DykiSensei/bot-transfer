@@ -15,7 +15,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from . import archive, audit
+from . import archive, audit, oauth
 from .access import Identity, authenticate
 from .db import transaction
 from .pressure import ContentBusy, content_lock
@@ -38,20 +38,29 @@ def credential(
 Key = Annotated[str, Depends(credential)]
 
 
-def _verify(root: Path, path: str, key: str) -> Identity:
+def _verify(root: Path, path: str, key: str, origin: str = "") -> Identity:
+    if path == "/mcp":
+        return oauth.authenticate_mcp_token(root, origin, key)
     if path.startswith("/api/archive/"):
         archive.authorize(key)
         return Identity(archive.ACTOR, "archive")
     with transaction(root) as db:
         if path.startswith("/d/"):
             row = db.execute(
-                """SELECT client_id,key_id FROM tickets t JOIN api_keys k ON k.id=t.key_id
-                WHERE t.token_hash=? AND t.expires_at>? AND k.revoked_at IS NULL""",
+                """SELECT coalesce(k.client_id, og.bt_client_id) AS client_id,
+                          coalesce(t.key_id, t.oauth_grant_id) AS key_id,
+                          t.oauth_grant_id
+                   FROM tickets t
+                   LEFT JOIN api_keys k ON k.id=t.key_id AND k.revoked_at IS NULL
+                   LEFT JOIN oauth_grants og ON og.id=t.oauth_grant_id AND og.revoked_at IS NULL
+                   WHERE t.token_hash=? AND t.expires_at>?
+                     AND ((t.key_id IS NOT NULL AND k.id IS NOT NULL)
+                          OR (t.oauth_grant_id IS NOT NULL AND og.id IS NOT NULL))""",
                 (hashlib.sha256(path[3:].encode()).hexdigest(), int(time.time())),
             ).fetchone()
             if not row:
                 raise HTTPException(404, "ticket not found")
-            return Identity(*row)
+            return Identity(row["client_id"], row["key_id"], row["oauth_grant_id"])
         return authenticate(db, key)
 
 
@@ -129,10 +138,29 @@ def category(path):
     }.get(path.rsplit("/", 1)[-1], "ordinary")
 
 
+_PUBLIC_GET_PATHS = {
+    "/skill.md",
+    "/openapi.json",
+    "/",
+    "/.well-known/oauth-protected-resource",
+    "/.well-known/oauth-protected-resource/mcp",
+    "/.well-known/oauth-authorization-server",
+    "/.well-known/openid-configuration",
+    "/oauth/authorize",
+}
+_PUBLIC_POST_PATHS = {
+    "/oauth/authorize",
+    "/oauth/register",
+    "/oauth/token",
+    "/oauth/revoke",
+}
+
+
 class RequestGuard:
-    def __init__(self, app: ASGIApp, root: Path):
+    def __init__(self, app: ASGIApp, root: Path, origin: str = ""):
         self.app = app
         self.root = root
+        self.origin = origin
         self.budget = Budget()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -163,17 +191,62 @@ class RequestGuard:
             await send(message)
 
         post = scope["method"] == "POST"
-        if not post and path in ("/skill.md", "/openapi.json", "/"):
+        if not post and path in _PUBLIC_GET_PATHS:
             await self.app(scope, receive, respond)
+            return
+        if post and path in _PUBLIC_POST_PATHS:
+            remaining = 65536
+            length = Headers(scope=scope).get("content-length")
+            if length is not None:
+                if not length.isascii() or not length.isdigit() or len(length) > 20:
+                    await JSONResponse({"detail": "invalid length"}, status_code=400)(
+                        scope, receive, respond
+                    )
+                    return
+                if int(length) > remaining:
+                    await JSONResponse({"detail": "body too large"}, status_code=413)(
+                        scope, receive, respond
+                    )
+                    return
+
+            async def limited_oauth() -> Message:
+                nonlocal remaining
+                message = await receive()
+                remaining -= len(message.get("body", b""))
+                if remaining < 0:
+                    raise HTTPException(413, "body too large")
+                return message
+
+            await self.app(scope, limited_oauth, respond)
             return
         try:
             try:
-                key = (
-                    ""
-                    if path.startswith("/d/")
-                    else credential(await bearer(Request(scope)))
+                if path == "/mcp" and not oauth.mcp_enabled():
+                    raise HTTPException(404, "mcp disabled")
+                if path == "/mcp":
+                    auth = await bearer(Request(scope))
+                    if auth is None:
+                        raise HTTPException(
+                            401,
+                            "missing credentials",
+                            headers={
+                                "WWW-Authenticate": oauth.www_authenticate_header(
+                                    self.origin
+                                )
+                            },
+                        )
+                    key = auth.credentials
+                else:
+                    key = (
+                        ""
+                        if path.startswith("/d/")
+                        else credential(await bearer(Request(scope)))
+                    )
+                actor = await run_in_threadpool(
+                    _verify, self.root, path, key, self.origin
                 )
-                actor = await run_in_threadpool(_verify, self.root, path, key)
+                if path == "/mcp":
+                    scope.setdefault("state", {})["mcp_identity"] = actor
                 identity = ("worker" if kind == "archive" else "bot", actor.client)
                 self.budget.acquire(identity, kind)
                 acquired = True

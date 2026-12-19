@@ -303,9 +303,9 @@ def _restore_stream(raw, target_root, final, verify_decrypt):
         if fk_errors:
             raise RuntimeError(f"restored database has {len(fk_errors)} FK errors")
         schema_version = conn.execute("PRAGMA user_version").fetchone()[0]
-        if schema_version not in (4, 5) or schema_version != manifest["schema_version"]:
+        if schema_version not in (4, 5, 6) or schema_version != manifest["schema_version"]:
             raise ValueError("unsupported backup schema")
-        table = "online_objects" if schema_version == 5 else "objects"
+        table = "online_objects" if schema_version >= 5 else "objects"
         actual = dict(conn.execute(f"SELECT sha256,size FROM {table}"))
         if actual != {item["sha256"]: item["size"] for item in expected_objects}:
             raise ValueError("manifest disagrees with database")
@@ -320,13 +320,19 @@ def _restore_stream(raw, target_root, final, verify_decrypt):
             conn.execute("DELETE FROM uploads")
             conn.execute("DELETE FROM grants")
             conn.execute("UPDATE clients SET enabled=0")
-            if schema_version == 5:
+            if schema_version >= 5:
                 conn.execute("UPDATE archive_spaces SET enabled=0")
                 conn.execute("DELETE FROM pending_evictions")
                 if conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE name='runtime_state'"
                 ).fetchone():
                     conn.execute("DELETE FROM runtime_state")
+            if schema_version >= 6:
+                conn.execute("DELETE FROM oauth_tokens")
+                conn.execute("DELETE FROM oauth_codes")
+                conn.execute("DELETE FROM mcp_approvals")
+                conn.execute("DELETE FROM oauth_grants")
+                conn.execute("DELETE FROM oauth_clients")
             audit.record(
                 conn,
                 action="admin.restore",

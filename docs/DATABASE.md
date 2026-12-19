@@ -1,6 +1,6 @@
-# Bot Transfer 数据库设计（Schema v5）
+# Bot Transfer 数据库设计（Schema v6）
 
-服务端采用 SQLite 3.37+（`STRICT` 表 + `WAL` 模式）保存元数据，二进制对象存放在私有对象目录 `objects/`（支持分块 AES-256-GCM 静态加密），分片暂存在 `chunks/`。新建数据库以 [schema.sql](../bot_transfer/schema.sql) 为准，当前数据库版本 `PRAGMA user_version = 5`。所有时间均为 UTC Unix 秒，过期条件为 `expires_at <= now`。
+服务端采用 SQLite 3.37+（`STRICT` 表 + `WAL` 模式）保存元数据，二进制对象存放在私有对象目录 `objects/`（支持分块 AES-256-GCM 静态加密），分片暂存在 `chunks/`。新建数据库以 [schema.sql](../bot_transfer/schema.sql) 为准，当前数据库版本 `PRAGMA user_version = 6`。所有时间均为 UTC Unix 秒，过期条件为 `expires_at <= now`。
 
 > 迁移过程创建的 SQLite 备份仅包含元数据，不含对象文件；完整备份与恢复请使用 `cli backup --encrypt` / `cli restore`，详见[生产运维与安全指南](OPERATIONS.md)。
 
@@ -8,14 +8,15 @@
 
 1. 初始化时强制验证 `PRAGMA journal_mode = WAL`，每次连接启用 `PRAGMA foreign_keys = ON`。
 2. `initialize()` 版本策略：
-   - `user_version = 0`：执行 `schema.sql` 直接建库到版本 5（同时初始化单例 `shared` 空间 r0）。
-   - `user_version = 5`：正常启动。
-   - `user_version = 1`、`2`、`3` 或 `4`：拒绝直接启动，提示管理员执行 `python -m bot_transfer.cli migrate`。
+   - `user_version = 0`：执行 `schema.sql` 直接建库到版本 6（同时初始化单例 `shared` 空间 r0）。
+   - `user_version = 6`：正常启动。
+   - `user_version = 1`–`5`：拒绝直接启动，提示管理员执行 `python -m bot_transfer.cli migrate`。
    - 更高版本：拒绝启动。
-3. **顺序迁移**（[002_m2.sql](../bot_transfer/migrations/002_m2.sql)、[003_m3.sql](../bot_transfer/migrations/003_m3.sql)、[004_m4.sql](../bot_transfer/migrations/004_m4.sql)、[005_m5.sql](../bot_transfer/migrations/005_m5.sql) 与 `db.migrate_database()`）：
-   - 支持从 v1–v4 到 v5 连续顺序迁移；每一步迁移前先通过 SQLite 在线备份 API (`Connection.backup`) 将当前版本库完整备份至 `backups/metadata-v<N>-<timestamp>.sqlite3`。
+3. **顺序迁移**（[002_m2.sql](../bot_transfer/migrations/002_m2.sql)–[006_m6.sql](../bot_transfer/migrations/006_m6.sql) 与 `db.migrate_database()`）：
+   - 支持从 v1–v5 到 v6 连续顺序迁移；每一步迁移前先通过 SQLite 在线备份 API (`Connection.backup`) 将当前版本库完整备份至 `backups/metadata-v<N>-<timestamp>.sqlite3`。
    - `v3 → v4` 为 `objects` 增加 `encrypted` 标记并新增脱敏审计表 `audit_events`。
-   - v5 增加写入归属表 `client_objects`、可选归档范围 `archive_spaces` 与回执 `archive_receipts`，记录 `objects.published_at`、`evicted_at` 和在线视图 `online_objects`。迁移时按最近引用时间保守保护旧内容，不推测历史作者归属。消费上传时同步清除对应的完成会话。
+   - `v4 → v5` 增加写入归属表 `client_objects`、可选归档范围 `archive_spaces` 与回执 `archive_receipts`，记录 `objects.published_at`、`evicted_at` 和在线视图 `online_objects`。
+   - `v5 → v6` 增加远程 MCP OAuth 2.1 表（`oauth_clients`、`mcp_approvals`、`oauth_codes`、`oauth_grants`、`oauth_tokens`），扩展 `tickets` 支持 `oauth_grant_id` 并同步扩展级联撤权触发器。
    - 每步事务提交前强制执行 `PRAGMA foreign_key_check`，提交后复核 `PRAGMA integrity_check = ok` 和 `PRAGMA foreign_key_check`。
 
 ## 定时任务与中断恢复

@@ -11,7 +11,7 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 
-from . import audit, maintenance
+from . import audit, maintenance, oauth
 from .backup import create_backup, restore_backup
 from .commits import admin_restore_trash, rollback_space, run_gc
 from .crypto import (
@@ -222,6 +222,21 @@ def _parser() -> argparse.ArgumentParser:
     audit_cmd.add_argument("--space", type=_space_target, default=None)
     audit_cmd.add_argument("--action", default=None)
 
+    mcp_approve_cmd = commands.add_parser(
+        "mcp-approve",
+        help="generate a 5-minute single-use OAuth approval code bound to a client",
+    )
+    mcp_approve_cmd.add_argument("client", type=_identifier)
+    mcp_approve_cmd.add_argument("--label", default="", help="optional note (e.g. 'Claude Duet')")
+    mcp_approve_cmd.add_argument("--ttl", type=_positive_int, default=300, help="lifetime in seconds (30-3600)")
+
+    mcp_list_cmd = commands.add_parser("mcp-list", help="list MCP OAuth grants")
+    mcp_list_cmd.add_argument("client", type=_identifier, nargs="?", default=None)
+
+    commands.add_parser("mcp-revoke", help="permanently revoke an MCP OAuth grant").add_argument(
+        "grant_id"
+    )
+
     backup_cmd = commands.add_parser(
         "backup", help="create a consistent SQLite + objects backup archive"
     )
@@ -287,6 +302,24 @@ def _run(db: sqlite3.Connection, args: argparse.Namespace) -> str | None:
             action=args.action,
         )
         return json.dumps(events, sort_keys=True)
+
+    if action == "mcp-approve":
+        created = oauth.create_approval(
+            db, args.client, label=args.label, ttl=args.ttl, now=now
+        )
+        return created["code"]
+
+    if action == "mcp-list":
+        grants = oauth.list_grants(db, args.client)
+        return "\n".join(
+            f"{g['id']} {g['client']} {g['status']} name={g['client_name'] or '-'} label={g['label'] or '-'} last={g['last_used_at'] or 0}"
+            for g in grants
+        )
+
+    if action == "mcp-revoke":
+        if not oauth.revoke_grant(db, args.grant_id, now=now):
+            raise ValueError("unknown MCP grant ID")
+        return None
 
     if action == "project-add":
         space_id = f"projects/{args.project}"

@@ -15,7 +15,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 
-from . import audit, maintenance
+from . import audit, maintenance, oauth
 from .admin_security import Sessions
 from .commits import admin_restore_trash, rollback_space, run_gc
 from .crypto import key_fingerprint, load_master_key
@@ -93,6 +93,12 @@ class TrashPurgeInput(Input):
     space: SpaceId
     mode: Literal["id", "expired", "all"]
     trash_id: str | None = Field(None, min_length=1, max_length=128)
+
+
+class McpApprovalInput(Input):
+    client: Identifier
+    label: str = Field("", max_length=80)
+    ttl_seconds: int = Field(300, ge=30, le=3600)
 
 
 def _issue_client_key(db: sqlite3.Connection, client: str, now: int) -> tuple[str, str]:
@@ -727,6 +733,33 @@ def create_admin_app(
                 action=action or None,
             )
         return {"events": events}
+
+    @app.get("/admin/api/mcp")
+    def mcp_status(_: Admin):
+        with transaction(root) as db:
+            now = int(time.time())
+            return {
+                "enabled": oauth.mcp_enabled(),
+                "approvals": oauth.list_approvals(db, now),
+                "grants": oauth.list_grants(db),
+            }
+
+    @app.post("/admin/api/mcp/approvals")
+    def create_mcp_approval(body: McpApprovalInput, _: Admin):
+        try:
+            with transaction(root, write=True) as db:
+                return oauth.create_approval(
+                    db, body.client, label=body.label, ttl=body.ttl_seconds
+                )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/admin/api/mcp/grants/{grant_id}/revoke")
+    def revoke_mcp_grant(grant_id: str, _: Admin):
+        with transaction(root, write=True) as db:
+            if not oauth.revoke_grant(db, grant_id):
+                raise HTTPException(404, "unknown MCP grant ID")
+        return {"ok": True}
 
     # Serve compiled Vue 3 + TypeScript SPA when present.
     if _STATIC_DIR.exists() and (_STATIC_DIR / "index.html").exists():

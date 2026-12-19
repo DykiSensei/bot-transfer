@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import StoragePanel from "./StoragePanel.vue";
+import McpPanel from "./McpPanel.vue";
 import {
   adminRequest,
   formatBytes,
@@ -13,7 +14,7 @@ import {
   type TrashRow,
 } from "./api";
 
-type Tab = "overview" | "clients" | "spaces" | "history" | "audit" | "storage";
+type Tab = "overview" | "clients" | "spaces" | "history" | "audit" | "storage" | "mcp";
 
 const tokenInput = ref("");
 sessionStorage.removeItem("bt_admin_token");
@@ -317,11 +318,12 @@ onUnmounted(()=>window.clearTimeout(idle));
     <header class="topbar">
       <div class="brand">
         <strong>Bot Transfer</strong>
-        <span class="badge">M5 管理面板</span>
+        <span class="badge">管理面板</span>
       </div>
       <nav v-if="isAuthed" class="nav">
         <button :class="{ active: tab === 'overview' }" @click="switchTab('overview')">总览</button>
         <button :class="{ active: tab === 'storage' }" @click="switchTab('storage')">存储与告警</button>
+        <button :class="{ active: tab === 'mcp' }" @click="switchTab('mcp')">MCP 授权</button>
         <button :class="{ active: tab === 'clients' }" @click="switchTab('clients')">客户端与密钥</button>
         <button :class="{ active: tab === 'spaces' }" @click="switchTab('spaces')">空间与授权</button>
         <button :class="{ active: tab === 'history' }" @click="switchTab('history')">版本与回收站</button>
@@ -421,6 +423,8 @@ onUnmounted(()=>window.clearTimeout(idle));
 
         <StoragePanel v-if="tab === 'storage'" :token="token" @expired="logout" @activity="resetIdle"
           @alerts="count => { if (overview) overview.alert_count = count }" />
+
+        <McpPanel v-if="tab === 'mcp'" :token="token" :clients="clients" @expired="logout" @activity="resetIdle" />
 
         <!-- Clients -->
         <section v-if="tab === 'clients'" class="stack">

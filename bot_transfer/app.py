@@ -1,16 +1,17 @@
 """M3 HTTP adapter. Disable HTTP access logging to avoid exposing ticket paths."""
 
+import json
 import os
 from pathlib import Path
 from typing import Annotated
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from fastapi import FastAPI, Form, HTTPException, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from starlette.concurrency import run_in_threadpool
 
-from . import archive, bundles, commits, maintenance, reads, uploads
+from . import archive, bundles, commits, maintenance, mcp_server, oauth, reads, uploads
 from .crypto import load_master_key
 from .db import data_root, initialize
 from .guard import Key, RequestGuard
@@ -99,7 +100,8 @@ def create_app(root: Path | None = None, base_url: str | None = None) -> FastAPI
         redoc_url=None,
         redirect_slashes=False,
     )
-    app.add_middleware(RequestGuard, root=root)
+    app.add_middleware(RequestGuard, root=root, origin=origin)
+    oauth_state = oauth.OAuthState()
 
     @app.exception_handler(HTTPException)
     async def http_error(request: Request, exc: HTTPException) -> JSONResponse:
@@ -467,5 +469,114 @@ def create_app(root: Path | None = None, base_url: str | None = None) -> FastAPI
     @app.post("/api/archive/confirm")
     def archive_confirm(key: Key, body: archive.Confirmation):
         return archive.confirm(root, key, body)
+
+    # --- Optional Remote MCP (Streamable HTTP + OAuth 2.1) ---
+
+    @app.get("/.well-known/oauth-protected-resource", include_in_schema=False)
+    @app.get("/.well-known/oauth-protected-resource/mcp", include_in_schema=False)
+    def oauth_protected_resource():
+        oauth.require_mcp_enabled()
+        return oauth.protected_resource_metadata(origin)
+
+    @app.get("/.well-known/oauth-authorization-server", include_in_schema=False)
+    @app.get("/.well-known/openid-configuration", include_in_schema=False)
+    def oauth_auth_server():
+        oauth.require_mcp_enabled()
+        return oauth.authorization_server_metadata(origin)
+
+    @app.post("/oauth/register", include_in_schema=False)
+    async def oauth_register(request: Request):
+        oauth.require_mcp_enabled()
+        try:
+            payload = await request.json()
+        except Exception as exc:
+            raise HTTPException(400, "invalid json body") from exc
+        return await run_in_threadpool(oauth.register_client, root, oauth_state, payload)
+
+    @app.get("/oauth/authorize", include_in_schema=False)
+    def oauth_authorize_get(
+        client_id: str = "",
+        redirect_uri: str = "",
+        response_type: str = "",
+        code_challenge: str = "",
+        code_challenge_method: str = "",
+        scope: str = "",
+        state: str = "",
+        resource: str | None = None,
+    ):
+        return oauth.authorize_get(
+            root,
+            origin,
+            oauth_state,
+            client_id=client_id,
+            redirect_uri=redirect_uri,
+            response_type=response_type,
+            code_challenge=code_challenge,
+            code_challenge_method=code_challenge_method,
+            scope=scope,
+            oauth_state=state,
+            resource=resource,
+        )
+
+    @app.post("/oauth/authorize", include_in_schema=False)
+    async def oauth_authorize_post(request: Request):
+        raw = (await request.body()).decode("utf-8", errors="replace")
+        form = dict(parse_qsl(raw, keep_blank_values=True))
+        return await run_in_threadpool(
+            oauth.authorize_post,
+            root,
+            oauth_state,
+            form_token=form.get("form_token", ""),
+            decision=form.get("decision", ""),
+            approval_code=form.get("approval_code", ""),
+        )
+
+    async def _oauth_params(request: Request) -> dict[str, str]:
+        ctype = request.headers.get("content-type", "").lower()
+        body = await request.body()
+        if "application/json" in ctype:
+            try:
+                parsed = json.loads(body.decode("utf-8"))
+                return {str(k): str(v) for k, v in parsed.items() if v is not None}
+            except Exception as exc:
+                raise HTTPException(400, "invalid json body") from exc
+        return dict(parse_qsl(body.decode("utf-8", errors="replace"), keep_blank_values=True))
+
+    @app.post("/oauth/token", include_in_schema=False)
+    async def oauth_token(request: Request):
+        oauth.require_mcp_enabled()
+        params = await _oauth_params(request)
+        return await run_in_threadpool(oauth.exchange_token, root, origin, params)
+
+    @app.post("/oauth/revoke", include_in_schema=False)
+    async def oauth_revoke(request: Request):
+        oauth.require_mcp_enabled()
+        params = await _oauth_params(request)
+        return await run_in_threadpool(oauth.revoke_token, root, params.get("token", ""))
+
+    @app.post("/mcp", include_in_schema=False)
+    async def mcp_post(request: Request):
+        oauth.require_mcp_enabled()
+        who = getattr(request.state, "mcp_identity", None)
+        if who is None:
+            raise HTTPException(
+                401,
+                "missing credentials",
+                headers={"WWW-Authenticate": oauth.www_authenticate_header(origin)},
+            )
+        body = await request.body()
+        return await run_in_threadpool(
+            mcp_server.handle_mcp_request, root, origin, who, body
+        )
+
+    @app.get("/mcp", include_in_schema=False)
+    def mcp_get():
+        oauth.require_mcp_enabled()
+        return Response(status_code=405, headers={"Allow": "POST, DELETE"})
+
+    @app.delete("/mcp", include_in_schema=False)
+    def mcp_delete():
+        oauth.require_mcp_enabled()
+        return Response(status_code=204)
 
     return app

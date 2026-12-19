@@ -11,7 +11,7 @@ from typing import BinaryIO
 
 from fastapi import HTTPException
 
-from . import audit
+from . import audit, oauth
 from .access import (
     active_grants,
     authenticate,
@@ -737,6 +737,7 @@ def run_gc(
         expired_sessions = db.execute(
             "DELETE FROM upload_sessions WHERE expires_at <= ?", (ts,)
         ).rowcount
+        oauth.prune_expired(db, ts)
         active_sessions = {
             r[0]
             for r in db.execute(

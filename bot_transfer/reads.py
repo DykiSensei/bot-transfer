@@ -346,7 +346,7 @@ def _lookup(db: Connection, space_id: str, revision: int, path: str) -> tuple[st
     return row["sha256"], row["size"]
 
 
-def issue(root: Path, origin: str, key: str, body: TicketRequest) -> Ticket:
+def issue(root: Path, origin: str, key: str | object, body: TicketRequest) -> Ticket:
     with transaction(root, write=True) as db:
         now = int(time.time())
         who = authenticate(db, key)
@@ -359,9 +359,17 @@ def issue(root: Path, origin: str, key: str, body: TicketRequest) -> Ticket:
         digest = hashlib.sha256(token.encode()).hexdigest()
         expires = now + 600
         db.execute(
-            """INSERT INTO tickets (token_hash, key_id, space_id, revision, path, expires_at)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (digest, who.key_id, body.space_id, body.revision, body.path, expires),
+            """INSERT INTO tickets (token_hash, key_id, oauth_grant_id, space_id, revision, path, expires_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (
+                digest,
+                None if who.oauth_grant_id is not None else who.key_id,
+                who.oauth_grant_id,
+                body.space_id,
+                body.revision,
+                body.path,
+                expires,
+            ),
         )
         audit.record(
             db,
@@ -482,15 +490,18 @@ def redeem(
     with transaction(root) as db:
         now = int(time.time())
         row = db.execute(
-            """SELECT t.space_id, t.revision, t.path, e.sha256, o.size, c.id AS client_id, t.key_id
+            """SELECT t.space_id, t.revision, t.path, e.sha256, o.size,
+                      c.id AS client_id, coalesce(t.key_id, t.oauth_grant_id) AS audit_key_id
                FROM tickets t
                JOIN entries e USING (space_id, revision, path)
                JOIN online_objects o USING (sha256)
-               JOIN api_keys k ON t.key_id = k.id
-               JOIN clients c ON c.id = k.client_id
+               LEFT JOIN api_keys k ON t.key_id = k.id AND k.revoked_at IS NULL
+               LEFT JOIN oauth_grants og ON t.oauth_grant_id = og.id AND og.revoked_at IS NULL
+               JOIN clients c ON c.id = coalesce(k.client_id, og.bt_client_id)
                WHERE t.token_hash = ?
                  AND t.expires_at > ?
-                 AND k.revoked_at IS NULL
+                 AND ((t.key_id IS NOT NULL AND k.id IS NOT NULL)
+                      OR (t.oauth_grant_id IS NOT NULL AND og.id IS NOT NULL))
                  AND c.enabled = 1
                  AND EXISTS (
                      SELECT 1 FROM grants g
@@ -509,9 +520,72 @@ def redeem(
         action="ticket.redeem",
         status=response.status_code,
         actor=row["client_id"],
-        key_id=row["key_id"],
+        key_id=row["audit_key_id"],
         space_id=row["space_id"],
         target=row["path"],
         revision=row["revision"],
     )
     return response
+
+
+def read_text_file(
+    root: Path,
+    key: str | object,
+    space_id: str,
+    revision: int | None,
+    path: str,
+    max_bytes: int = 262144,
+) -> dict:
+    with transaction(root) as db:
+        now = int(time.time())
+        who = authenticate(db, key)
+        head, grants = active_grants(db, who, space_id, now)
+        rev = head if revision is None else revision
+        if not db.execute(
+            "SELECT 1 FROM revisions WHERE space_id = ? AND revision = ?",
+            (space_id, rev),
+        ).fetchone():
+            raise HTTPException(404, "revision not found")
+        if not can_read(grants, path):
+            raise HTTPException(404, "file not found")
+        digest, size = _lookup(db, space_id, rev, path)
+    if size > max_bytes:
+        raise HTTPException(
+            413,
+            f"file size {size} exceeds read_file limit {max_bytes}; use create_download_ticket for large/binary files",
+        )
+    obj_file = object_path(root, digest)
+    master_key = load_master_key() if is_encrypted_file(obj_file) else None
+    if is_encrypted_file(obj_file) and master_key is None:
+        raise HTTPException(500, "master key required to read encrypted object")
+    raw = b"".join(iter_object_bytes(root, digest, master_key=master_key))
+    if b"\x00" in raw:
+        raise HTTPException(
+            415,
+            "binary file cannot be returned as UTF-8 text; use create_download_ticket",
+        )
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise HTTPException(
+            415,
+            "file is not valid UTF-8 text; use create_download_ticket",
+        ) from exc
+    audit.record_standalone(
+        root,
+        action="file.download",
+        status=200,
+        actor=who.client,
+        key_id=who.key_id,
+        space_id=space_id,
+        target=path,
+        revision=rev,
+    )
+    return {
+        "space": space_id,
+        "revision": rev,
+        "path": path,
+        "size": size,
+        "sha256": digest,
+        "content": text,
+    }

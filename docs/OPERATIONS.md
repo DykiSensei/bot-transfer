@@ -1,6 +1,6 @@
 # 生产运维、安全加固与备份恢复指南
 
-本文汇总 Bot Transfer（协议 4.0 / Schema v5）的生产部署、静态加密、隔离管理面板、限流、容量治理、审计与备份恢复规范。可选的内网拉取与 NAS 归档工作流见[可选内网归档指南](ARCHIVE.md)。
+本文汇总 Bot Transfer（协议 4.0 / Schema v6）的生产部署、静态加密、隔离管理面板、限流、容量治理、审计与备份恢复规范。远程 MCP 接入见[远程 MCP 接入指南](MCP.md)，可选的内网拉取与 NAS 归档工作流见[可选内网归档指南](ARCHIVE.md)。
 
 ## 1. 对象静态加密与主密钥托管
 
@@ -114,6 +114,7 @@ API 启动后由后台线程每 10 秒检查巡检周期是否到期（数据目
 | `DOWNLOAD_MIB_PER_SEC` / `ARCHIVE_MIB_PER_SEC` | `64` / `64`（普通下载与归档下载速率预算） |
 | `ARCHIVE_ENABLED` | 默认 `0`（关闭可选内网拉取归档） |
 | `ARCHIVE_TOKEN_FILE` | 启用归档时的独立 `bta_` 令牌文件路径 |
+| `MCP_ENABLED` | 默认 `0`（设为 `1` 开启远程 Streamable HTTP MCP 与 OAuth 2.1） |
 
 ## 7. 加密备份、Restic 异地备份与空环境恢复
 

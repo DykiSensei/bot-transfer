@@ -1,5 +1,5 @@
 -- SQLite 3.37+. Open a fresh connection with foreign_keys=ON before running.
--- Schema version 5 (M5: quota ownership and private archive enrollment).
+-- Schema version 6 (M6: Remote MCP OAuth 2.1, one-time approvals, and OAuth-backed tickets).
 BEGIN IMMEDIATE;
 
 CREATE TABLE IF NOT EXISTS clients (
@@ -137,19 +137,90 @@ CREATE TABLE IF NOT EXISTS upload_parts (
     PRIMARY KEY (session_id, part_number)
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS oauth_clients (
+    client_id TEXT PRIMARY KEY CHECK (length(client_id) BETWEEN 1 AND 512),
+    client_name TEXT NOT NULL DEFAULT '',
+    redirect_uris TEXT NOT NULL,
+    token_endpoint_auth_method TEXT NOT NULL DEFAULT 'none'
+        CHECK (token_endpoint_auth_method IN ('none', 'client_secret_post')),
+    client_secret_hash TEXT
+        CHECK (client_secret_hash IS NULL OR (length(client_secret_hash) = 64 AND client_secret_hash NOT GLOB '*[^0-9a-f]*')),
+    created_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS oauth_clients_created ON oauth_clients(created_at);
+
+CREATE TABLE IF NOT EXISTS mcp_approvals (
+    id TEXT PRIMARY KEY,
+    code_hash TEXT NOT NULL UNIQUE
+        CHECK (length(code_hash) = 64 AND code_hash NOT GLOB '*[^0-9a-f]*'),
+    client_id TEXT NOT NULL REFERENCES clients(id),
+    label TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used_at INTEGER
+) STRICT;
+CREATE INDEX IF NOT EXISTS mcp_approvals_client ON mcp_approvals(client_id, expires_at);
+
+CREATE TABLE IF NOT EXISTS oauth_codes (
+    code_hash TEXT PRIMARY KEY
+        CHECK (length(code_hash) = 64 AND code_hash NOT GLOB '*[^0-9a-f]*'),
+    oauth_client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+    bt_client_id TEXT NOT NULL REFERENCES clients(id),
+    redirect_uri TEXT NOT NULL,
+    code_challenge TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    scope TEXT NOT NULL DEFAULT '',
+    label TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    consumed_at INTEGER,
+    grant_id TEXT
+) STRICT;
+CREATE INDEX IF NOT EXISTS oauth_codes_expiry ON oauth_codes(expires_at);
+
+CREATE TABLE IF NOT EXISTS oauth_grants (
+    id TEXT PRIMARY KEY,
+    oauth_client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+    bt_client_id TEXT NOT NULL REFERENCES clients(id),
+    client_name TEXT NOT NULL DEFAULT '',
+    label TEXT NOT NULL DEFAULT '',
+    resource TEXT NOT NULL,
+    scope TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER,
+    revoked_at INTEGER
+) STRICT;
+CREATE INDEX IF NOT EXISTS oauth_grants_bt_client ON oauth_grants(bt_client_id);
+
+CREATE TABLE IF NOT EXISTS oauth_tokens (
+    id TEXT PRIMARY KEY,
+    grant_id TEXT NOT NULL REFERENCES oauth_grants(id) ON DELETE CASCADE,
+    token_type TEXT NOT NULL CHECK (token_type IN ('access', 'refresh')),
+    token_hash TEXT NOT NULL UNIQUE
+        CHECK (length(token_hash) = 64 AND token_hash NOT GLOB '*[^0-9a-f]*'),
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    revoked_at INTEGER
+) STRICT;
+CREATE INDEX IF NOT EXISTS oauth_tokens_grant ON oauth_tokens(grant_id, token_type);
+CREATE INDEX IF NOT EXISTS oauth_tokens_expiry ON oauth_tokens(expires_at);
+
 CREATE TABLE IF NOT EXISTS tickets (
     token_hash TEXT PRIMARY KEY
         CHECK (length(token_hash) = 64 AND token_hash NOT GLOB '*[^0-9a-f]*'),
-    key_id TEXT NOT NULL REFERENCES api_keys(id),
+    key_id TEXT REFERENCES api_keys(id),
+    oauth_grant_id TEXT REFERENCES oauth_grants(id) ON DELETE CASCADE,
     space_id TEXT NOT NULL,
     revision INTEGER NOT NULL,
     path TEXT NOT NULL,
     expires_at INTEGER NOT NULL,
+    CHECK ((key_id IS NOT NULL AND oauth_grant_id IS NULL) OR (key_id IS NULL AND oauth_grant_id IS NOT NULL)),
     FOREIGN KEY (space_id, revision, path)
         REFERENCES entries(space_id, revision, path)
         ON DELETE CASCADE
 ) STRICT;
 CREATE INDEX IF NOT EXISTS tickets_key_space ON tickets(key_id, space_id);
+CREATE INDEX IF NOT EXISTS tickets_oauth_space ON tickets(oauth_grant_id, space_id);
 CREATE INDEX IF NOT EXISTS tickets_expiry ON tickets(expires_at);
 
 CREATE TABLE IF NOT EXISTS trash (
@@ -195,7 +266,10 @@ AFTER DELETE ON grants
 BEGIN
     DELETE FROM tickets
     WHERE space_id = OLD.space_id
-      AND key_id IN (SELECT id FROM api_keys WHERE client_id = OLD.client_id)
+      AND (
+          key_id IN (SELECT id FROM api_keys WHERE client_id = OLD.client_id)
+          OR oauth_grant_id IN (SELECT id FROM oauth_grants WHERE bt_client_id = OLD.client_id)
+      )
       AND (OLD.prefix = '' OR instr(path, OLD.prefix) = 1);
     DELETE FROM uploads
     WHERE client_id = OLD.client_id
@@ -220,7 +294,10 @@ WHEN OLD.expires_at IS NOT NULL AND OLD.expires_at <= CAST(strftime('%s', 'now')
 BEGIN
     DELETE FROM tickets
     WHERE space_id = OLD.space_id
-      AND key_id IN (SELECT id FROM api_keys WHERE client_id = OLD.client_id)
+      AND (
+          key_id IN (SELECT id FROM api_keys WHERE client_id = OLD.client_id)
+          OR oauth_grant_id IN (SELECT id FROM oauth_grants WHERE bt_client_id = OLD.client_id)
+      )
       AND (OLD.prefix = '' OR instr(path, OLD.prefix) = 1);
 END;
 
@@ -233,9 +310,28 @@ END;
 CREATE TRIGGER IF NOT EXISTS remove_disabled_client_capabilities
 AFTER UPDATE OF enabled ON clients WHEN NEW.enabled = 0
 BEGIN
-    DELETE FROM tickets WHERE key_id IN (SELECT id FROM api_keys WHERE client_id = OLD.id);
+    DELETE FROM tickets
+    WHERE key_id IN (SELECT id FROM api_keys WHERE client_id = OLD.id)
+       OR oauth_grant_id IN (SELECT id FROM oauth_grants WHERE bt_client_id = OLD.id);
     DELETE FROM uploads WHERE client_id = OLD.id;
     DELETE FROM upload_sessions WHERE client_id = OLD.id;
+    DELETE FROM mcp_approvals WHERE client_id = OLD.id;
+    DELETE FROM oauth_codes WHERE bt_client_id = OLD.id;
+    UPDATE oauth_grants
+    SET revoked_at = coalesce(revoked_at, CAST(strftime('%s', 'now') AS INTEGER))
+    WHERE bt_client_id = OLD.id;
+    UPDATE oauth_tokens
+    SET revoked_at = coalesce(revoked_at, CAST(strftime('%s', 'now') AS INTEGER))
+    WHERE grant_id IN (SELECT id FROM oauth_grants WHERE bt_client_id = OLD.id);
+END;
+
+CREATE TRIGGER IF NOT EXISTS remove_revoked_oauth_grant_capabilities
+AFTER UPDATE OF revoked_at ON oauth_grants WHEN NEW.revoked_at IS NOT NULL
+BEGIN
+    DELETE FROM tickets WHERE oauth_grant_id = OLD.id;
+    UPDATE oauth_tokens
+    SET revoked_at = coalesce(revoked_at, NEW.revoked_at)
+    WHERE grant_id = OLD.id;
 END;
 
 -- A writer is charged only for content they publish, never for inherited snapshot entries.
@@ -290,5 +386,5 @@ CREATE TABLE runtime_state (
     name TEXT PRIMARY KEY,
     value TEXT NOT NULL
 ) STRICT;
-PRAGMA user_version = 5;
+PRAGMA user_version = 6;
 COMMIT;

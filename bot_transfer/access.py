@@ -12,6 +12,7 @@ from fastapi import HTTPException
 class Identity:
     client: str
     key_id: str
+    oauth_grant_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -21,7 +22,29 @@ class Grant:
     expires_at: int | None
 
 
-def authenticate(db: Connection, key: str) -> Identity:
+def authenticate(db: Connection, key: str | Identity) -> Identity:
+    if isinstance(key, Identity):
+        if key.oauth_grant_id is not None:
+            row = db.execute(
+                """SELECT g.bt_client_id, g.id FROM oauth_grants g JOIN clients c ON c.id=g.bt_client_id
+                   WHERE g.id=? AND g.revoked_at IS NULL AND c.enabled=1""",
+                (key.oauth_grant_id,),
+            ).fetchone()
+            if not row:
+                raise HTTPException(
+                    401, "invalid credentials", headers={"WWW-Authenticate": "Bearer"}
+                )
+            return Identity(row["bt_client_id"], row["id"], row["id"])
+        row = db.execute(
+            """SELECT k.client_id, k.id FROM api_keys k JOIN clients c ON c.id=k.client_id
+               WHERE k.id=? AND k.revoked_at IS NULL AND c.enabled=1""",
+            (key.key_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(
+                401, "invalid credentials", headers={"WWW-Authenticate": "Bearer"}
+            )
+        return Identity(row["client_id"], row["id"])
     row = db.execute(
         """SELECT k.client_id, k.id FROM api_keys k JOIN clients c ON c.id=k.client_id
            WHERE k.key_hash=? AND k.revoked_at IS NULL AND c.enabled=1""",

@@ -8,8 +8,8 @@ from sqlite3 import Connection
 from .db import transaction
 
 _SECRET_PATTERNS = (
-    (re.compile(r"\bbts_[A-Za-z0-9_-]{8,}"), "bts_[REDACTED]"),
-    (re.compile(r"\bbta_[A-Za-z0-9_-]{8,}"), "bta_[REDACTED]"),
+    (re.compile(r"\bbt[asocmr]_[A-Za-z0-9_-]{8,}"), "bt_secret_[REDACTED]"),
+    (re.compile(r"\bmcs_[A-Za-z0-9_-]{8,}"), "mcs_[REDACTED]"),
     (re.compile(r"Bearer\s+\S+", re.IGNORECASE), "Bearer [REDACTED]"),
     (re.compile(r"\bbt_[A-Za-z0-9_-]{8,}"), "bt_[REDACTED]"),
     (re.compile(r"/d/[A-Za-z0-9_-]{8,}"), "/d/[REDACTED]"),

@@ -93,7 +93,7 @@ def check_environment():
     with transaction(ROOT) as db:
         for table in ("objects", "clients", "archive_spaces", "archive_receipts"):
             assert db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 6
     assert request("/openapi.json")["info"]["version"] == "4.0.0"
     assert b"/admin/assets/" in request(
         "/", port=ADMIN, raw=True
@@ -117,9 +117,9 @@ def migration():
             db.executescript(Path("schema-v4.sql").read_text())
             assert db.execute("PRAGMA user_version").fetchone()[0] == 4
         backups = migrate_database(root)
-        assert len(backups) == 1 and backups[0].is_file()
+        assert len(backups) == 2 and all(b.is_file() for b in backups)
         with transaction(root) as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 5
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 6
             assert not db.execute("PRAGMA foreign_key_check").fetchall()
             assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         log("synthetic-v4-migration", schema=5, backups=1, integrity="ok")

@@ -32,7 +32,8 @@ Bot Transfer 提供一个极简的中心化版本协作层：
 - **3-Way 并发自动合并**：多端基于同一旧版本修改不同文件时自动合并保留双方改动；修改同一文件或发生文件/目录层级冲突返回 `409`，不静默覆盖。
 - **幂等重试与无损恢复**：独立 `commit_requests` 表支持超时安全重放；删除文件默认进入 30 天软删除回收站；管理员整空间回滚生成新版本 `head + 1`，保留全部历史。
 
-### 通用大文件与 AI 友好读取
+### 通用大文件、远程 MCP 与 AI 友好读取
+- **远程 MCP（Streamable HTTP + OAuth 2.1）**：可选开启 `https://files.example.com/mcp`，原生适配 ChatGPT / Claude 等云端 AI 客户端；采用**一次性管理员授权码**（公网无常驻密码）+ PKCE 签发短期轮换令牌，**长期密钥永不进入模型上下文**，并可在管理面板一键撤销（详见 [docs/MCP.md](docs/MCP.md)）。
 - **分片断点续传**：小文本（≤ 1 MiB）随 JSON 内联提交，≤ 32 MiB 二进制单次上传，最大 **5 GiB** 大文件支持分片断点续传（每片 4 KiB–16 MiB），中断后查进度仅补传缺失分片。
 - **多种安全下载方式**：认证直链（支持 HTTP `Range`）、10 分钟纯 URL 临时票据（适配不支持自定义 Header 的下载器）、增量 `diff.json`、权限隔离的 `archive.zip`（≤ 256 MiB）以及一键合并可读文本 `bundle.txt`（前置权限过滤，自动跳过二进制、依赖目录和 `.env`/密钥等敏感配置并 UTF-8 安全截断）。
 - **开箱即用的 Agent 发现**：内置公开 `GET /skill.md` 操作指南与 `GET /openapi.json` 接口定义。
@@ -73,9 +74,9 @@ flowchart LR
 
     subgraph Server["自托管服务器 (Docker Compose)"]
         Nginx["Nginx HTTPS 反向代理\n(TLS / IP 限流 / 关闭路径日志)"]
-        API["FastAPI 业务服务\n127.0.0.1:18080\n(协议 4.0 / 身份限流 / 巡检)"]
+        API["FastAPI 业务服务\n127.0.0.1:18080\n(REST 4.0 + 可选 MCP/OAuth 2.1)"]
         Panel["隔离管理服务 + Vue 3 面板\n127.0.0.1:18081\n(仅回环 / 短期会话 / 二次确认)"]
-        Store["持久化存储卷\nSQLite WAL (v5) + BTENC1 密文对象"]
+        Store["持久化存储卷\nSQLite WAL (v6) + BTENC1 密文对象"]
         Secrets["独立只读密钥目录\nmaster.key / admin.token"]
     end
 
@@ -219,21 +220,22 @@ ssh -N -L 18081:127.0.0.1:18081 user@your-server
 ## 项目结构
 
 ```text
-bot_transfer/        # FastAPI 核心服务、加密、审计、限流、维护巡检、归档客户端、CLI 与迁移
-  migrations/        # SQLite 顺序迁移脚本（v1 -> v5）
+bot_transfer/        # FastAPI 核心服务、远程 MCP/OAuth 2.1、加密、审计、限流、巡检、归档与 CLI
+  migrations/        # SQLite 顺序迁移脚本（v1 -> v6）
   static/admin/      # 编译后的 Vue 3 管理面板静态产物
 admin-ui/            # 管理面板源码（Vue 3 + TypeScript + Vite）
 deploy/              # Nginx 反向代理模板、Restic 备份脚本与隔离测试 Compose
-docs/                # 统一协议、数据库、架构、CLI、运维与可选归档文档
+docs/                # 统一协议、MCP、数据库、架构、CLI、运维与可选归档文档
 scripts/             # 5 GiB 大文件校验、面板测试、隔离容器验收与发布前安全检查脚本
-tests/               # 57 项单元测试、迁移测试与本机 HTTP 联调测试
+tests/               # 单元测试、迁移测试、远程 MCP/OAuth 测试与本机 HTTP 联调测试
 ```
 
 ## 文档导航
 
 - [架构与设计概览](docs/ARCHITECTURE.md)
 - [HTTP API 协议（4.0）与请求示例](docs/API.md)
-- [数据库设计与一致性规则（Schema v5）](docs/DATABASE.md) · [SQLite 建库脚本](bot_transfer/schema.sql)
+- [远程 MCP（Streamable HTTP + OAuth 2.1）接入指南](docs/MCP.md)
+- [数据库设计与一致性规则（Schema v6）](docs/DATABASE.md) · [SQLite 建库脚本](bot_transfer/schema.sql)
 - [本地开发与全量 CLI 管理手册](docs/CLI.md)
 - [生产运维、静态加密、管理面板与备份恢复](docs/OPERATIONS.md)
 - [可选特色：内网 / OpenClaw 主动拉取与 NAS 归档](docs/ARCHIVE.md)
